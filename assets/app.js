@@ -34,6 +34,7 @@
     ];
     const aircraft = ["FPV 7\"", "FPV 10\"", "FPV 13\"", "Мультикоптер-розвідник", "Гексакоптер-бомбер", "Літаюче крило", "Літак-розвідник", "Ударний БпЛА літакового типу", "VTOL"].map((name) => ({ id: uid(), name }));
     const engines = ["Електро BLDC 2207", "Електро BLDC 2810", "Електро BLDC 4114", "ДВЗ 2-тактний", "ДВЗ 4-тактний", "Турбореактивний", "Гібрид"].map((name) => ({ id: uid(), name }));
+    const launchers = seedLaunchers();
     const equipment = ["Відеопередавач 5.8 ГГц", "Відеопередавач 1.2 ГГц", "Цифровий відеолінк", "Тепловізійна камера", "Денна камера з зумом", "Модуль ELRS", "Ретранслятор", "Система скиду", "GNSS-модуль / антиджам", "Автопілот / польотний контролер", "АКБ Li-Ion 6S", "Модуль автонаведення"].map((name) => ({ id: uid(), name }));
     // Умовні навчальні точки (замініть на свої)
     const ranges = [
@@ -81,7 +82,12 @@
         notes: "Обліт крила з тепловізором, калібрування автопілота.",
       },
     ];
-    return { version: 1, positions, aircraft, engines, equipment, ranges, people, sessions };
+    sessions[0].items.forEach((i) => (i.launcherId = launchers[0].id));
+    sessions[1].items[0].launcherId = launchers[2].id;
+    return { version: 1, positions, aircraft, engines, launchers, equipment, ranges, people, sessions };
+  }
+  function seedLaunchers() {
+    return ["Ручний запуск", "Зліт із землі (мультиротор)", "Катапульта пневматична", "Катапульта гумова (банджі)", "Пускова рейка", "Вертикальний зліт (VTOL)", "Пускова на автомобілі"].map((name) => ({ id: uid(), name }));
   }
 
   function defaultChecklist() {
@@ -99,14 +105,90 @@
     save();
   }
   function normalize() {
-    for (const k of ["positions", "aircraft", "engines", "equipment", "ranges", "people", "sessions"]) S[k] = Array.isArray(S[k]) ? S[k] : [];
+    if (!Array.isArray(S.launchers)) S.launchers = seedLaunchers();
+    for (const k of ["positions", "aircraft", "engines", "launchers", "equipment", "ranges", "people", "sessions"]) S[k] = Array.isArray(S[k]) ? S[k] : [];
     S.sessions.forEach((s) => { s.items ||= []; s.crew ||= []; s.checklist ||= []; });
     S.ranges.forEach((r) => { r.lat = Number(r.lat) || 0; r.lng = Number(r.lng) || 0; });
   }
-  function save() {
+  function save(fromServer) {
     try { localStorage.setItem(STORE_KEY, JSON.stringify(S)); } catch { /* приватний режим */ }
     updateStatusbar();
+    if (!fromServer) Sync.schedule();
   }
+
+  /* ---------- SYNC З СЕРВЕРОМ (база даних на Render) ---------- */
+  const Sync = (() => {
+    const base = String(window.POLIGON_API || "").replace(/\/$/, "");
+    const TOKEN_KEY = "poligon-token", VER_KEY = "poligon-server-version";
+    let mode = "local"; // local | online | error | auth
+    let version = Number(localStorage.getItem(VER_KEY)) || 0;
+    let timer = null, pushing = false, dirty = false;
+    const token = () => { try { return localStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; } };
+    const headers = () => ({ "Content-Type": "application/json", "X-Access-Token": token() });
+    const setVer = (v) => { version = v; try { localStorage.setItem(VER_KEY, String(v)); } catch {} };
+
+    function setMode(m, msg) {
+      mode = m;
+      const el = $("#syncState"); if (!el) return;
+      const led = el.querySelector(".led");
+      led.className = "led" + (m === "online" ? "" : m === "local" ? " off" : " err");
+      el.querySelector("span:last-child").textContent = msg || { online: "БД: онлайн", local: "БД: локально", error: "БД: помилка", auth: "БД: потрібен ключ" }[m];
+      const ft = $("#footNote"); if (ft) ft.textContent = m === "online" ? "Дані зберігаються у спільній базі даних на сервері (+ копія в браузері)." : "Дані зберігаються локально у браузері. Для передачі — Експорт/Імпорт JSON.";
+      el.title = m === "local" ? "Сервер не підключено — дані лише в цьому браузері" : m === "auth" ? "Натисніть, щоб ввести ключ доступу" : "Спільна база даних";
+    }
+    function askToken() {
+      const t = prompt("Ключ доступу до бази даних (ACCESS_TOKEN):", token());
+      if (t === null) return false;
+      try { localStorage.setItem(TOKEN_KEY, t.trim()); } catch {}
+      return true;
+    }
+    function applyServer(st) {
+      S = st.data; normalize(); setVer(st.version); save(true); render();
+    }
+    async function pull(initial) {
+      const r = await fetch(`${base}/api/state${initial ? "" : `?since=${version}`}`, { headers: headers() });
+      if (r.status === 401) { setMode("auth"); return false; }
+      if (!r.ok) throw new Error(r.status);
+      const st = await r.json();
+      if (st.unchanged) return true;
+      if (!st.data) { setVer(st.version); dirty = true; await push(); return true; } // порожня БД — заливаємо поточні дані
+      if (st.version !== version || initial) applyServer(st);
+      return true;
+    }
+    async function push() {
+      if (mode !== "online" && mode !== "error") return;
+      if (pushing) { dirty = true; return; }
+      pushing = true; dirty = false;
+      try {
+        const r = await fetch(`${base}/api/state`, { method: "PUT", headers: headers(), body: JSON.stringify({ version, data: S }) });
+        if (r.status === 409) { applyServer(await r.json()); toast("Дані оновлено з сервера — хтось змінив їх паралельно"); }
+        else if (r.status === 401) setMode("auth");
+        else if (!r.ok) throw new Error(r.status);
+        else { setVer((await r.json()).version); setMode("online"); }
+      } catch { setMode("error", "БД: немає зв'язку"); dirty = true; }
+      finally { pushing = false; if (dirty && mode === "online") schedule(); }
+    }
+    function schedule() {
+      if (mode === "local" || mode === "auth") return;
+      clearTimeout(timer); timer = setTimeout(push, 500);
+    }
+    async function connect() {
+      try {
+        const h = await fetch(`${base}/api/health`, { cache: "no-store" });
+        if (!h.ok) throw new Error("no api");
+        const info = await h.json();
+        if (!info.ok) throw new Error("no api");
+        if (info.auth && !token() && !askToken()) { setMode("auth"); return; }
+        setMode("online");
+        if (!(await pull(true))) { if (askToken()) return connect(); return; }
+        setInterval(() => { if (mode === "online" && !pushing && !timer_pending()) pull(false).catch(() => setMode("error", "БД: немає зв'язку")); }, 20000);
+      } catch {
+        setMode(base ? "error" : "local", base ? "БД: недоступна" : undefined);
+      }
+    }
+    const timer_pending = () => dirty;
+    return { connect, schedule, get mode() { return mode; }, retryAuth: () => { if (askToken()) connect(); } };
+  })();
   const byId = (list, id) => S[list].find((x) => x.id === id);
   const posName = (id) => byId("positions", id)?.name || "—";
   const roleTag = (id) => `<span class="tag ${ROLE_CLASS[id] || ""}">${esc(posName(id))}</span>`;
@@ -186,8 +268,13 @@
       const list = S.sessions.filter((s) => s.date === di && (!filter || s.rangeId === filter)).sort((a, b) => (a.start || "").localeCompare(b.start || ""));
       const hasConflict = list.some((s) => conflictsFor(s).length);
       const cls = ["day", d.getMonth() !== viewMonth && "other", di === todayIso && "today", di === selDate && "selected", (d.getDay() === 0 || d.getDay() === 6) && "weekend"].filter(Boolean).join(" ");
-      const pills = list.slice(0, 3).map((s) => `<div class="pill ${s.status}" title="${esc(s.title)}"><span class="t">${esc(s.start || "")}</span>${esc(s.title)}</div>`).join("");
-      const more = list.length > 3 ? `<div class="more">+${list.length - 3} ще</div>` : "";
+      const pills = list.slice(0, 2).map((s) => {
+        const ac = [...new Set((s.items || []).map((i) => byId("aircraft", i.aircraftId)?.name).filter(Boolean))].join(", ");
+        const rg = byId("ranges", s.rangeId)?.name || "";
+        const crewN = (s.crew || []).length;
+        return `<div class="pill ${s.status}" title="${esc(`${s.title}\n${ac}\n${rg}\nРозрахунок: ${crewN}`)}"><div class="p1"><span class="t">${esc(s.start || "")}</span>${esc(ac || s.title)}</div><div class="p2">${esc(rg)}${crewN ? ` · 👥${crewN}` : ""}</div></div>`;
+      }).join("");
+      const more = list.length > 2 ? `<div class="more">+${list.length - 2} ще</div>` : "";
       html += `<div class="${cls}" data-date="${di}"><div class="dnum"><span>${d.getDate()}</span>${hasConflict ? '<i class="warn-ico" title="Конфлікт">!</i>' : ""}</div>${pills}${more}</div>`;
     }
     $("#calGrid").innerHTML = html;
@@ -196,10 +283,12 @@
 
   function renderDay() {
     const d = parseIso(selDate);
+    const qf = $("#quickForm");
+    if (qf && qf.dataset.forDate !== selDate) { qf.date.value = selDate; qf.dataset.forDate = selDate; }
     $("#dayTitle").textContent = `${d.getDate()} ${MONTHS_GEN[d.getMonth()]}, ${WEEKDAYS[d.getDay()]}`;
     const list = S.sessions.filter((s) => s.date === selDate).sort((a, b) => (a.start || "").localeCompare(b.start || ""));
     if (!list.length) {
-      $("#dayList").innerHTML = `<div class="empty">Виїздів не заплановано.<br>Натисніть «+ Виїзд» або двічі клікніть по даті.</div>`;
+      $("#dayList").innerHTML = `<div class="empty">На цю дату виїздів немає.<br>Заповніть форму вище або двічі клікніть по даті.</div>`;
       return;
     }
     $("#dayList").innerHTML = list.map(sessionCard).join("");
@@ -211,9 +300,10 @@
       const a = byId("aircraft", it.aircraftId)?.name || "?";
       const e = byId("engines", it.engineId)?.name;
       const q = byId("equipment", it.equipmentId)?.name;
-      return `<div>${esc(a)}${it.qty > 1 ? " ×" + it.qty : ""}${e ? ` · <span class="hint">${esc(e)}</span>` : ""}${q ? ` → ${esc(q)}` : ""}${it.result ? ` <span class="badge ${it.result === "ok" ? "done" : it.result === "fail" ? "critical" : "high"}">${RESULT[it.result]}</span>` : ""}</div>`;
+      const ln = byId("launchers", it.launcherId)?.name;
+      return `<div><b>${esc(a)}</b>${it.qty > 1 ? " ×" + it.qty : ""}${ln ? ` · <span class="hint">🚀 ${esc(ln)}</span>` : ""}${e ? ` · <span class="hint">${esc(e)}</span>` : ""}${q ? ` → ${esc(q)}` : ""}${it.result ? ` <span class="badge ${it.result === "ok" ? "done" : it.result === "fail" ? "critical" : "high"}">${RESULT[it.result]}</span>` : ""}</div>`;
     }).join("") || "—";
-    const crew = (s.crew || []).map((c) => { const p = byId("people", c.personId); return p ? `<div>${roleTag(c.role)} ${esc(p.callsign || p.name)}</div>` : ""; }).join("") || "—";
+    const crew = (s.crew || []).map((c) => { const p = byId("people", c.personId); return p ? `<div>${roleTag(c.role)} ${esc(personLabel(p))}</div>` : ""; }).join("") || "—";
     const cf = conflictsFor(s);
     const ck = s.checklist || [];
     const ckDone = ck.filter((c) => c.done).length;
@@ -240,6 +330,84 @@
     </div>`;
   }
 
+
+  /* ---------- QUICK ADD ---------- */
+  const NEW = "__new";
+  function quickSelect(list, sel, empty, allowNew) {
+    return options(list, sel, empty) + (allowNew ? `<option value="${NEW}">＋ додати новий…</option>` : "");
+  }
+  function fillQuick() {
+    const f = $("#quickForm"); if (!f) return;
+    const keep = { rangeId: f.rangeId.value, aircraftId: f.aircraftId.value, launcherId: f.launcherId.value };
+    if (!S.ranges.some((r) => r.id === keep.rangeId)) keep.rangeId = S.ranges[0]?.id || "";
+    f.rangeId.innerHTML = quickSelect("ranges", keep.rangeId, "— оберіть локацію —");
+    f.aircraftId.innerHTML = quickSelect("aircraft", keep.aircraftId, "— тип ЛА —", true);
+    f.launcherId.innerHTML = quickSelect("launchers", keep.launcherId, "— пускова —", true);
+    $("#peopleList").innerHTML = S.people.map((p) => `<option value="${esc(personLabel(p))}">${esc(posName(p.position))}</option>`).join("");
+    $$("#quickCrew select").forEach((sel) => { const v = sel.value; sel.innerHTML = posOptions(v); });
+    if (!$("#quickCrew").children.length) ["senior", "pilot", "tuner", "chirp"].forEach(addQuickRow);
+  }
+  function addQuickRow(role) {
+    const row = document.createElement("div");
+    row.className = "q-row";
+    row.innerHTML = `<select class="q-role">${posOptions(role)}</select><input class="q-name" list="peopleList" placeholder="Позивний або ПІБ" autocomplete="off"><button type="button" class="icon-btn" title="Прибрати">✕</button>`;
+    $("#quickCrew").appendChild(row);
+    return row;
+  }
+  function resolvePerson(text, role) {
+    const v = text.trim(); if (!v) return null;
+    const lc = v.toLowerCase();
+    let p = S.people.find((x) => personLabel(x).toLowerCase() === lc || (x.callsign && x.callsign.toLowerCase() === lc) || x.name.toLowerCase() === lc);
+    if (!p) {
+      const m = v.match(/^([^·]+?)\s*·\s*(.+)$/);
+      p = { id: uid(), name: m ? m[2] : v, callsign: m ? m[1].toUpperCase() : "", position: role, phone: "", unit: "" };
+      S.people.push(p);
+    }
+    return p;
+  }
+  function quickDraft() {
+    const f = $("#quickForm");
+    const crew = $$("#quickCrew .q-row").map((r) => ({ name: r.querySelector(".q-name").value, role: r.querySelector(".q-role").value }))
+      .map((c) => ({ personId: resolvePerson(c.name, c.role)?.id, role: c.role })).filter((c) => c.personId);
+    return {
+      id: null, title: genCode(), date: f.date.value || selDate, start: f.start.value || "08:00", end: f.end.value || "17:00",
+      rangeId: f.rangeId.value, status: "planned", priority: "normal", freq: "", weather: "", ceiling: "", notes: "",
+      items: [{ aircraftId: f.aircraftId.value === NEW ? "" : f.aircraftId.value, launcherId: f.launcherId.value === NEW ? "" : f.launcherId.value, engineId: "", equipmentId: "", qty: Number(f.qty.value) || 1, result: "" }],
+      crew, checklist: defaultChecklist(),
+    };
+  }
+  function bindQuick() {
+    const f = $("#quickForm");
+    f.addEventListener("change", (e) => {
+      const sel = e.target;
+      if (sel.value !== NEW) return;
+      const key = sel.name === "aircraftId" ? "aircraft" : "launchers";
+      const n = prompt(key === "aircraft" ? "Новий тип ЛА:" : "Нова пускова установка:");
+      if (n && n.trim()) { const it = { id: uid(), name: n.trim() }; S[key].push(it); save(); fillQuick(); sel.value = it.id; }
+      else sel.value = "";
+    });
+    $("#quickCrew").addEventListener("click", (e) => { if (e.target.closest(".icon-btn")) e.target.closest(".q-row").remove(); });
+    $("#quickCrew").addEventListener("change", (e) => {
+      if (!e.target.classList.contains("q-name")) return;
+      const p = S.people.find((x) => personLabel(x) === e.target.value);
+      if (p?.position) e.target.parentElement.querySelector(".q-role").value = p.position;
+    });
+    $("#quickAddRole").onclick = () => addQuickRow("pilot").querySelector(".q-name").focus();
+    $("#quickMore").onclick = () => { const d = quickDraft(); save(); openSession(null, d.date, d); };
+    f.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (!f.rangeId.value) { toast("Оберіть локацію полігону"); f.rangeId.focus(); return; }
+      if (!f.aircraftId.value || f.aircraftId.value === NEW) { toast("Оберіть тип ЛА"); f.aircraftId.focus(); return; }
+      const d = quickDraft();
+      d.id = uid();
+      S.sessions.push(d);
+      selDate = d.date; const dt = parseIso(selDate); viewYear = dt.getFullYear(); viewMonth = dt.getMonth();
+      $$("#quickCrew .q-name").forEach((i) => (i.value = ""));
+      save(); render();
+      toast(`Додано: ${d.title} на ${d.date}`);
+    });
+  }
+
   /* ---------- SESSION DIALOG ---------- */
   const options = (list, sel, empty = "—") => `<option value="">${empty}</option>` + S[list].map((x) => `<option value="${x.id}" ${x.id === sel ? "selected" : ""}>${esc(x.name)}${x.region ? " — " + esc(x.region) : ""}</option>`).join("");
   const peopleOptions = (sel) => `<option value="">— оберіть —</option>` + [...S.people].sort((a, b) => (a.callsign || a.name).localeCompare(b.callsign || b.name)).map((p) => `<option value="${p.id}" ${p.id === sel ? "selected" : ""}>${esc(personLabel(p))}</option>`).join("");
@@ -251,12 +419,12 @@
     return `ОП-${w}-${n}`;
   }
 
-  function openSession(id, date) {
+  function openSession(id, date, draft) {
     const src = id ? byId("sessions", id) : null;
-    editing = src ? JSON.parse(JSON.stringify(src)) : {
+    editing = src ? JSON.parse(JSON.stringify(src)) : draft || {
       id: null, title: genCode(), date: date || selDate, start: "08:00", end: "17:00", rangeId: S.ranges[0]?.id || "",
       status: "planned", priority: "normal", freq: "", weather: "", ceiling: "", notes: "",
-      items: [{ aircraftId: "", engineId: "", equipmentId: "", qty: 1, result: "" }], crew: [], checklist: defaultChecklist(),
+      items: [{ aircraftId: "", engineId: "", launcherId: "", equipmentId: "", qty: 1, result: "" }], crew: [], checklist: defaultChecklist(),
     };
     const f = $("#sessionForm");
     $("#sessKicker").textContent = src ? "РЕДАГУВАННЯ" : "НОВИЙ ВИЇЗД";
@@ -277,10 +445,11 @@
     $("#itemsBody").innerHTML = editing.items.map((it, i) => `<tr data-i="${i}">
       <td><select data-k="aircraftId">${options("aircraft", it.aircraftId)}</select></td>
       <td><select data-k="engineId">${options("engines", it.engineId)}</select></td>
+      <td><select data-k="launcherId">${options("launchers", it.launcherId)}</select></td>
       <td><select data-k="equipmentId">${options("equipment", it.equipmentId)}</select></td>
       <td style="width:70px"><input type="number" min="1" data-k="qty" value="${esc(it.qty || 1)}"></td>
       <td style="width:120px"><select data-k="result">${Object.entries(RESULT).map(([k, v]) => `<option value="${k}" ${k === (it.result || "") ? "selected" : ""}>${v}</option>`).join("")}</select></td>
-      <td style="width:32px"><button type="button" class="icon-btn" data-del="item" title="Прибрати">✕</button></td></tr>`).join("") || `<tr><td colspan="6" class="hint">Немає рядків</td></tr>`;
+      <td style="width:32px"><button type="button" class="icon-btn" data-del="item" title="Прибрати">✕</button></td></tr>`).join("") || `<tr><td colspan="7" class="hint">Немає рядків</td></tr>`;
   }
   function renderCrew() {
     $("#crewBody").innerHTML = editing.crew.map((c, i) => `<tr data-i="${i}">
@@ -328,7 +497,7 @@
     });
     $("#btnAddItem").onclick = () => {
       const last = editing.items[editing.items.length - 1];
-      editing.items.push({ aircraftId: last?.aircraftId || "", engineId: last?.engineId || "", equipmentId: "", qty: 1, result: "" });
+      editing.items.push({ aircraftId: last?.aircraftId || "", engineId: last?.engineId || "", launcherId: last?.launcherId || "", equipmentId: "", qty: 1, result: "" });
       renderItems();
     };
     $("#btnAddCrew").onclick = () => {
@@ -347,7 +516,7 @@
     dlg.addEventListener("close", () => {
       if (dlg.returnValue !== "save") return;
       readForm();
-      editing.items = editing.items.filter((it) => it.aircraftId || it.equipmentId || it.engineId);
+      editing.items = editing.items.filter((it) => it.aircraftId || it.equipmentId || it.engineId || it.launcherId);
       editing.crew = editing.crew.filter((c) => c.personId);
       editing.checklist = editing.checklist.filter((c) => c.t.trim());
       editing.ceiling = editing.ceiling ? Number(editing.ceiling) : "";
@@ -390,6 +559,7 @@
       const e = byId("engines", it.engineId)?.name || "—";
       const q = byId("equipment", it.equipmentId)?.name || "—";
       L.push(`  ${i + 1}. ${a} ×${it.qty || 1}`);
+      L.push(`     пуск:   ${byId("launchers", it.launcherId)?.name || "—"}`);
       L.push(`     двигун: ${e}`);
       L.push(`     тест:   ${q}${it.result ? `  [${RESULT[it.result]}]` : ""}`);
     });
@@ -521,6 +691,7 @@
   /* ---------- REFS ---------- */
   const REFS = [
     { key: "aircraft", title: "Типи літальних апаратів", ph: "напр. FPV 8\"", usage: (id) => S.sessions.filter((s) => s.items?.some((i) => i.aircraftId === id)).length },
+    { key: "launchers", title: "Пускові установки", ph: "напр. Катапульта 4 м", usage: (id) => S.sessions.filter((s) => s.items?.some((i) => i.launcherId === id)).length },
     { key: "equipment", title: "Обладнання для тестування", ph: "напр. Модуль ELRS 2.4", usage: (id) => S.sessions.filter((s) => s.items?.some((i) => i.equipmentId === id)).length },
     { key: "engines", title: "Типи двигунів", ph: "напр. BLDC 3115", usage: (id) => S.sessions.filter((s) => s.items?.some((i) => i.engineId === id)).length },
     { key: "positions", title: "Посади на полігоні", ph: "напр. Технік", usage: (id) => S.people.filter((p) => p.position === id).length + S.sessions.reduce((n, s) => n + (s.crew || []).filter((c) => c.role === id).length, 0), locked: ["senior", "pilot", "tuner", "chirp"] },
@@ -563,6 +734,7 @@
       bars("Типи ЛА (борти)", count("aircraft", "aircraftId")),
       bars("Обладнання на тестах", count("equipment", "equipmentId")),
       bars("Двигуни", count("engines", "engineId")),
+      bars("Пускові установки", count("launchers", "launcherId")),
       bars("Найактивніші бійці", S.people.map((p) => [p.callsign || p.name, ss.filter((s) => (s.crew || []).some((c) => c.personId === p.id)).length])),
       bars("Статуси", Object.entries(STATUS).map(([id, n]) => [n, ss.filter((s) => s.status === id).length])),
     ].join("");
@@ -579,6 +751,7 @@
   }
   function render() {
     fillFilters();
+    fillQuick();
     const active = $(".view.active").id.replace("view-", "");
     if (active === "calendar") renderCalendar();
     if (active === "map") { renderRangeList(); refreshMap(); }
@@ -621,6 +794,7 @@
     });
 
     bindSessionDialog();
+    bindQuick();
 
     $("#briefClose").onclick = () => $("#briefDlg").close();
     $("#briefPrint").onclick = () => window.print();
@@ -712,8 +886,10 @@
   }
 
   /* ---------- BOOT ---------- */
+  setTimeout(() => $("#syncState")?.addEventListener("click", () => { if (Sync.mode === "auth" || Sync.mode === "error") Sync.retryAuth(); }), 0);
   load();
   bind();
   tick(); setInterval(tick, 1000);
   render();
+  Sync.connect();
 })();
