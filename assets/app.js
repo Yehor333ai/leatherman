@@ -365,6 +365,7 @@
     const d = parseIso(s.date);
     const L = [];
     L.push("═══════════════════════════════════════════");
+    L.push("  ★ БРУСИЛІВСЬКІ КОВБАСИ ★");
     L.push(`  РОЗПОРЯДЖЕННЯ НА ВИЇЗД · ${s.title}`);
     L.push("═══════════════════════════════════════════");
     L.push(`ДАТА:      ${d.getDate()} ${MONTHS_GEN[d.getMonth()]} ${d.getFullYear()} (${WEEKDAYS[d.getDay()]})`);
