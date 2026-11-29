@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Полігон — кабінет планування</title>
+  <meta name="description" content="Кабінет планування випробувань на полігонах: календар, борти, обладнання, двигуни, точки полігонів, особовий склад.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;800&family=Russo+One&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="assets/style.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230b0f0a'/%3E%3Ccircle cx='16' cy='16' r='10' fill='none' stroke='%23c9a227' stroke-width='2'/%3E%3Cpath d='M16 2v8M16 22v8M2 16h8M22 16h8' stroke='%23c9a227' stroke-width='2'/%3E%3C/svg%3E">
+</head>
+<body>
+  <div class="scanlines" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="10"/><path d="M16 2v8M16 22v8M2 16h8M22 16h8"/><circle cx="16" cy="16" r="2" class="dot"/></svg>
+      <div>
+        <div class="brand-title">ПОЛІГОН<span class="slash">//</span>ПЛАН</div>
+        <div class="brand-sub">КАБІНЕТ ПЛАНУВАННЯ ВИПРОБУВАНЬ</div>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="calendar">Календар</button>
+      <button class="tab" data-tab="map">Карта</button>
+      <button class="tab" data-tab="people">Особовий склад</button>
+      <button class="tab" data-tab="refs">Довідники</button>
+      <button class="tab" data-tab="stats">Аналітика</button>
+    </nav>
+    <div class="clock">
+      <div><span class="lbl">KYIV</span> <span id="clockKyiv">--:--:--</span></div>
+      <div><span class="lbl">ZULU</span> <span id="clockZulu">--:--:--</span></div>
+    </div>
+  </header>
+
+  <div class="statusbar">
+    <span class="led"></span><span>СИСТЕМА: ОНЛАЙН</span>
+    <span class="sep">|</span><span id="sbSummary">—</span>
+    <span class="grow"></span>
+    <button class="btn ghost sm" id="btnExport" title="Зберегти всі дані у файл">⇩ Експорт</button>
+    <label class="btn ghost sm" title="Завантажити дані з файлу">⇧ Імпорт<input type="file" id="fileImport" accept="application/json" hidden></label>
+  </div>
+
+  <main>
+    <!-- КАЛЕНДАР -->
+    <section class="view active" id="view-calendar">
+      <div class="cal-layout">
+        <div class="panel">
+          <div class="panel-head">
+            <div class="cal-nav">
+              <button class="btn sm" id="calPrev" aria-label="Попередній місяць">◀</button>
+              <h2 id="calTitle">—</h2>
+              <button class="btn sm" id="calNext" aria-label="Наступний місяць">▶</button>
+              <button class="btn ghost sm" id="calToday">Сьогодні</button>
+            </div>
+            <div class="cal-filter">
+              <select id="calRangeFilter"><option value="">Всі полігони</option></select>
+            </div>
+          </div>
+          <div class="cal-grid-head">
+            <div>ПН</div><div>ВТ</div><div>СР</div><div>ЧТ</div><div>ПТ</div><div class="we">СБ</div><div class="we">НД</div>
+          </div>
+          <div class="cal-grid" id="calGrid"></div>
+          <div class="legend">
+            <span><i class="st st-planned"></i>Заплановано</span>
+            <span><i class="st st-confirmed"></i>Підтверджено</span>
+            <span><i class="st st-done"></i>Виконано</span>
+            <span><i class="st st-cancelled"></i>Скасовано</span>
+            <span><i class="warn-ico">!</i>Конфлікт</span>
+          </div>
+        </div>
+
+        <aside class="panel day-panel">
+          <div class="panel-head">
+            <div>
+              <div class="kicker">ДОБА</div>
+              <h2 id="dayTitle">—</h2>
+            </div>
+            <button class="btn primary" id="btnAddSession">+ Виїзд</button>
+          </div>
+          <div id="dayList" class="day-list"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- КАРТА -->
+    <section class="view" id="view-map">
+      <div class="map-layout">
+        <div class="panel map-wrap">
+          <div class="panel-head">
+            <h2>Точки полігонів</h2>
+            <span class="hint">Клік по карті — додати нову точку</span>
+          </div>
+          <div id="map"></div>
+        </div>
+        <aside class="panel">
+          <div class="panel-head"><h2>Реєстр точок</h2><button class="btn sm" id="btnAddRange">+ Точка</button></div>
+          <div id="rangeList" class="list"></div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ОСОБОВИЙ СКЛАД -->
+    <section class="view" id="view-people">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Особовий склад</h2>
+          <div class="row gap">
+            <input type="search" id="peopleSearch" placeholder="Пошук: ПІБ / позивний…">
+            <select id="peopleRoleFilter"><option value="">Всі посади</option></select>
+            <button class="btn primary" id="btnAddPerson">+ Боєць</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr><th>Позивний</th><th>ПІБ</th><th>Посада</th><th>Підрозділ</th><th>Зв'язок</th><th>Виїздів</th><th>Найближчий</th><th></th></tr></thead>
+            <tbody id="peopleBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ДОВІДНИКИ -->
+    <section class="view" id="view-refs">
+      <div class="refs-grid" id="refsGrid"></div>
+    </section>
+
+    <!-- АНАЛІТИКА -->
+    <section class="view" id="view-stats">
+      <div class="kpis" id="kpis"></div>
+      <div class="stats-grid" id="statsGrid"></div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>Дані зберігаються локально у браузері. Для передачі — Експорт/Імпорт JSON.</span>
+    <span class="grow"></span>
+    <button class="btn danger ghost sm" id="btnReset">Скинути все</button>
+  </footer>
+
+  <!-- МОДАЛКА ВИЇЗДУ -->
+  <dialog id="sessionDlg" class="dlg wide">
+    <form method="dialog" id="sessionForm">
+      <div class="dlg-head">
+        <div><div class="kicker" id="sessKicker">НОВИЙ ВИЇЗД</div><h2 id="sessHead">Планування випробувань</h2></div>
+        <button class="btn ghost sm" value="cancel" formnovalidate>✕</button>
+      </div>
+      <div class="dlg-body">
+        <div class="form-grid">
+          <label class="span2">Позначення операції
+            <div class="row">
+              <input name="title" required placeholder="ОП-ГРАНІТ-07">
+              <button type="button" class="btn sm" id="btnGenCode" title="Згенерувати кодову назву">⟳</button>
+            </div>
+          </label>
+          <label>Дата<input type="date" name="date" required></label>
+          <label>Статус
+            <select name="status">
+              <option value="planned">Заплановано</option>
+              <option value="confirmed">Підтверджено</option>
+              <option value="done">Виконано</option>
+              <option value="cancelled">Скасовано</option>
+            </select>
+          </label>
+          <label>Початок<input type="time" name="start" value="08:00"></label>
+          <label>Кінець<input type="time" name="end" value="17:00"></label>
+          <label class="span2">Полігон / точка<select name="rangeId" required></select></label>
+          <label>Пріоритет
+            <select name="priority">
+              <option value="normal">Звичайний</option>
+              <option value="high">Високий</option>
+              <option value="critical">Критичний</option>
+            </select>
+          </label>
+          <label>Частота / канал<input name="freq" placeholder="напр. 433 / 5.8G CH4"></label>
+        </div>
+
+        <div class="sub-head"><h3>Борти та вироби</h3><button type="button" class="btn sm" id="btnAddItem">+ Рядок</button></div>
+        <div class="table-wrap"><table class="tbl compact"><thead><tr><th>Тип ЛА</th><th>Двигун</th><th>Обладнання, що тестується</th><th>К-сть</th><th>Результат</th><th></th></tr></thead><tbody id="itemsBody"></tbody></table></div>
+
+        <div class="sub-head"><h3>Розрахунок</h3><button type="button" class="btn sm" id="btnAddCrew">+ Боєць</button></div>
+        <div class="table-wrap"><table class="tbl compact"><thead><tr><th>Боєць</th><th>Посада на полігоні</th><th></th></tr></thead><tbody id="crewBody"></tbody></table></div>
+        <div id="crewWarn" class="warnbox" hidden></div>
+
+        <div class="sub-head"><h3>Чек-лист перед виїздом</h3><button type="button" class="btn sm" id="btnAddCheck">+ Пункт</button></div>
+        <div id="checkList" class="checks"></div>
+
+        <div class="form-grid">
+          <label>Погода / вітер<input name="weather" placeholder="напр. вітер ПнЗ 4 м/с, хмарно"></label>
+          <label>Ліміт висоти, м<input type="number" name="ceiling" min="0" placeholder="напр. 300"></label>
+          <label class="span2">Задача / нотатки<textarea name="notes" rows="3" placeholder="Мета випробувань, порядок, вимоги безпеки…"></textarea></label>
+        </div>
+      </div>
+      <div class="dlg-foot">
+        <button type="button" class="btn danger ghost" id="btnDelSession">Видалити</button>
+        <span class="grow"></span>
+        <button class="btn ghost" value="cancel" formnovalidate>Скасувати</button>
+        <button class="btn primary" value="save" id="btnSaveSession">Зберегти</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- УНІВЕРСАЛЬНА МОДАЛКА -->
+  <dialog id="genDlg" class="dlg">
+    <form method="dialog" id="genForm">
+      <div class="dlg-head"><h2 id="genTitle">—</h2><button class="btn ghost sm" value="cancel" formnovalidate>✕</button></div>
+      <div class="dlg-body" id="genBody"></div>
+      <div class="dlg-foot"><span class="grow"></span><button class="btn ghost" value="cancel" formnovalidate>Скасувати</button><button class="btn primary" value="save">Зберегти</button></div>
+    </form>
+  </dialog>
+
+  <!-- БРИФІНГ -->
+  <dialog id="briefDlg" class="dlg wide">
+    <div class="dlg-head"><h2>Розпорядження на виїзд</h2><button class="btn ghost sm" id="briefClose">✕</button></div>
+    <div class="dlg-body"><pre id="briefText" class="brief"></pre></div>
+    <div class="dlg-foot"><span class="grow"></span><button class="btn" id="briefCopy">Копіювати текст</button><button class="btn primary" id="briefPrint">Друк</button></div>
+  </dialog>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="assets/vendor/leaflet/leaflet.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>
